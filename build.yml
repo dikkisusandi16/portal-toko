@@ -1,0 +1,173 @@
+name: Rilis Portal Toko
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['portal-toko.html', '.github/workflows/build.yml']
+permissions:
+  contents: write
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: '8.7'
+
+      - name: Kunci tanda tangan (disimpan terenkripsi)
+        env:
+          KUNCI: ${{ secrets.KUNCI }}
+        run: |
+          [ ${#KUNCI} -ge 16 ] || { echo "Isi secret KUNCI minimal 16 karakter"; exit 1; }
+          K="$RUNNER_TEMP/kunci.keystore"
+          if [ -f kunci.enc ]; then
+            openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -in kunci.enc -out "$K" -pass env:KUNCI
+          else
+            keytool -genkeypair -keystore "$K" -storepass android -keypass android -alias portal -keyalg RSA -keysize 2048 -validity 10000 -dname CN=Portal
+            openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -in "$K" -out kunci.enc -pass env:KUNCI
+            git add kunci.enc
+            git -c user.name=bot -c user.email=bot@users.noreply.github.com commit -m "Kunci aplikasi terenkripsi (jangan dihapus)"
+            git push
+          fi
+
+      - name: Buat proyek Android
+        run: |
+          mkdir -p app/src/main/java/com/dikki/portal app/src/main/assets app/src/main/res/drawable
+          cp portal-toko.html app/src/main/assets/index.html
+
+          cat > settings.gradle <<'X'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          X
+
+          cat > build.gradle <<'X'
+          plugins { id 'com.android.application' version '8.5.2' apply false }
+          X
+
+          cat > app/build.gradle <<'X'
+          plugins { id 'com.android.application' }
+          android {
+              namespace 'com.dikki.portal'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.dikki.portal'
+                  minSdk 26
+                  targetSdk 34
+                  versionCode Integer.parseInt(System.getenv('GITHUB_RUN_NUMBER'))
+                  versionName "1." + System.getenv('GITHUB_RUN_NUMBER')
+              }
+              signingConfigs {
+                  tetap {
+                      storeFile file(System.getenv('RUNNER_TEMP') + '/kunci.keystore')
+                      storePassword 'android'
+                      keyAlias 'portal'
+                      keyPassword 'android'
+                  }
+              }
+              buildTypes { release { signingConfig signingConfigs.tetap } }
+          }
+          X
+
+          cat > app/src/main/res/drawable/icon.xml <<'X'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp" android:height="108dp"
+              android:viewportWidth="108" android:viewportHeight="108">
+              <path android:fillColor="#0284C7" android:pathData="M0,0h108v108H0z"/>
+              <path android:fillColor="#FFFFFF" android:pathData="M28,30h52l6,20H22zM28,54h52v28H62V64H46v18H28z"/>
+          </vector>
+          X
+
+          cat > app/src/main/AndroidManifest.xml <<'X'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <application android:label="Portal Toko" android:icon="@drawable/icon"
+                  android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true"
+                      android:configChanges="orientation|screenSize|keyboardHidden|uiMode"
+                      android:windowSoftInputMode="adjustResize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          X
+
+          cat > app/src/main/java/com/dikki/portal/MainActivity.java <<'X'
+          package com.dikki.portal;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.os.Bundle;
+          import android.webkit.*;
+          import android.widget.Toast;
+
+          public class MainActivity extends Activity {
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  WebView web = new WebView(this);
+                  web.setFitsSystemWindows(true);
+                  web.getSettings().setJavaScriptEnabled(true);
+                  web.getSettings().setDomStorageEnabled(true);
+                  web.setWebChromeClient(new WebChromeClient());
+                  web.setWebViewClient(new WebViewClient() {
+                      @Override
+                      public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
+                          try { startActivity(new Intent(Intent.ACTION_VIEW, r.getUrl())); }
+                          catch (Exception e) { Toast.makeText(MainActivity.this, "Tidak bisa membuka link", Toast.LENGTH_SHORT).show(); }
+                          return true;
+                      }
+                  });
+                  setContentView(web);
+                  new Thread(this::cekVersi).start();
+                  try (java.util.Scanner sc = new java.util.Scanner(getAssets().open("index.html"), "UTF-8")) {
+                      web.loadDataWithBaseURL("https://portal.local/", sc.useDelimiter("\\A").next(), "text/html", "UTF-8", null);
+                  } catch (java.io.IOException e) {
+                      Toast.makeText(this, "Halaman tidak ditemukan", Toast.LENGTH_LONG).show();
+                  }
+              }
+
+              private void cekVersi() {
+                  try {
+                      java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL("https://api.github.com/repos/REPO_APP/releases/latest").openConnection();
+                      c.setConnectTimeout(8000);
+                      c.setReadTimeout(8000);
+                      if (c.getResponseCode() != 200) return;
+                      String isi;
+                      try (java.util.Scanner sc = new java.util.Scanner(c.getInputStream(), "UTF-8")) {
+                          isi = sc.useDelimiter("\\A").next();
+                      }
+                      org.json.JSONObject r = new org.json.JSONObject(isi);
+                      long baru = Long.parseLong(r.getString("tag_name").substring(1));
+                      if (baru <= getPackageManager().getPackageInfo(getPackageName(), 0).versionCode) return;
+                      String apk = r.getJSONArray("assets").getJSONObject(0).getString("browser_download_url");
+                      runOnUiThread(() -> {
+                          if (isFinishing()) return;
+                          new android.app.AlertDialog.Builder(this)
+                              .setTitle("🚀 Ada versi baru")
+                              .setMessage("Unduh, lalu tekan Instal. Tidak perlu uninstall.")
+                              .setPositiveButton("Unduh", (d, i) -> startActivity(new Intent(Intent.ACTION_VIEW, android.net.Uri.parse(apk))))
+                              .setNegativeButton("Nanti", null)
+                              .show();
+                      });
+                  } catch (Exception e) { }
+              }
+          }
+          X
+          sed -i "s|REPO_APP|$GITHUB_REPOSITORY|" app/src/main/java/com/dikki/portal/MainActivity.java
+
+      - name: Build dan rilis
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gradle assembleRelease --no-daemon
+          cp app/build/outputs/apk/release/app-release.apk PortalToko.apk
+          gh release create "v$GITHUB_RUN_NUMBER" PortalToko.apk --title "Portal Toko v$GITHUB_RUN_NUMBER" --notes "Pasang di atas versi lama, tidak perlu uninstall"
